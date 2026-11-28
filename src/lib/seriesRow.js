@@ -2,8 +2,13 @@ import { FORMATS, STATUS } from "./util";
 
 /**
  * Only columns that exist on public.series are sent to Supabase. This keeps
- * internal lookup metadata (_source_id, _ageRating) and any accidental form
- * fields from turning an otherwise valid add into an opaque database error.
+ * internal lookup metadata (_source_id, _ageRating), joined data (footnotes,
+ * recommendations) and any accidental form fields from turning an otherwise
+ * valid add/edit into an opaque "column does not exist" database error.
+ *
+ * Verified against schema.sql + supabase/01_reconcile_and_fix.sql (and the
+ * live table): source, pub_status, chapter, total_chapters, read_url and
+ * is_hidden are real columns.
  */
 export const SERIES_WRITE_FIELDS = Object.freeze([
   "user_id",
@@ -59,7 +64,8 @@ export function seriesWritePayload(row = {}, userId, extra = {}) {
   const r = { ...row, ...extra };
   const status = clean(r.status);
   const format = clean(r.format);
-  const rating = Number(r.rating);
+  const rawRating = clean(r.rating);
+  const rating = rawRating === "" ? null : Number(rawRating);
   const excitement = whole(r.excitement, 0);
   return {
     user_id: clean(userId || r.user_id) || null,
@@ -93,19 +99,14 @@ export function reviewUpdatePayload(review) {
   return { review: nullable(review) };
 }
 
-/** Never hide a rejected insert behind a generic toast. */
-export function saveErrorMessage(error, updating = false) {
-  console.error(error);
-  const message = String(error?.message ?? error ?? "Unknown error");
-  return updating
-    ? `Could not save those changes. Please try again: ${message}`
-    : `Could not add this series, please try again: ${message}`;
+/** Never hide a rejected insert/update behind a generic toast. */
+export function saveErrorMessage(error) {
+  console.error("Supabase save error:", error);
+  return `Save error: ${String(error?.message ?? error ?? "Unknown error")}`;
 }
 
 /** Review failures need the real Supabase message, verbatim. */
 export function reviewSaveErrorMessage(error) {
-  console.error(error);
-  return `Review save error: ${String(
-    error?.message ?? error ?? "Unknown error"
-  )}`;
+  console.error("Supabase save error:", error);
+  return `Save error: ${String(error?.message ?? error ?? "Unknown error")}`;
 }

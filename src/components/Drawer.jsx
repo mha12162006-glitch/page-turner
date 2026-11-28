@@ -469,22 +469,31 @@ export default function Drawer({
       _ageRating,
       ...form
     } = latest;
-    const ok = await onSave(
-      {
-        ...form,
-        cover_url: httpUrl(latest.cover_url) || null,
-        genres: splitTags(latest.genres),
-        tags: splitTags(latest.tags),
-        warnings: joinWarnings(latest.warnings),
-        media: arr(latest.media).map(httpUrl).filter(Boolean),
-        rating: num(latest.rating),
-        chapter: num(latest.chapter),
-        total_chapters: num(latest.total_chapters),
-        read_url: httpUrl(latest.read_url) || null
-      },
-      chars,
-      { reviewChanged }
-    );
+    let ok;
+    try {
+      ok = await onSave(
+        {
+          ...form,
+          cover_url: httpUrl(latest.cover_url) || null,
+          genres: splitTags(latest.genres),
+          tags: splitTags(latest.tags),
+          warnings: joinWarnings(latest.warnings),
+          media: arr(latest.media).map(httpUrl).filter(Boolean),
+          rating: num(latest.rating),
+          chapter: num(latest.chapter),
+          total_chapters: num(latest.total_chapters),
+          read_url: httpUrl(latest.read_url) || null
+        },
+        chars,
+        { reviewChanged }
+      );
+    } catch (error) {
+      // A thrown save (for example a missing import or network failure) must
+      // never look like a no-op. Show the real message and keep the drawer open.
+      console.error("Supabase save error:", error);
+      notice(`Save error: ${String(error?.message ?? error ?? "Unknown error")}`);
+      return;
+    }
     if (ok !== false) savedReviewRef.current = latestReview;
   };
   const media = arr(f.media).map(httpUrl).filter(Boolean);

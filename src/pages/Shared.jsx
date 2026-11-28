@@ -4,6 +4,7 @@ import {
   findExistingSeries,
   isUniqueViolation,
   sb,
+  SERIES_COLUMNS,
   SHARED_SERIES_COLUMNS
 } from "../lib/supabase";
 import { saveErrorMessage, seriesWritePayload } from "../lib/seriesRow";
@@ -158,7 +159,11 @@ export default function Shared({ uid, sid, dark, setDark, me }) {
     });
     let result;
     try {
-      result = await sb.from("series").insert(payload).select("id").single();
+      result = await sb
+        .from("series")
+        .insert(payload)
+        .select(SERIES_COLUMNS)
+        .single();
     } catch (error) {
       say(saveErrorMessage(error));
       return false;
@@ -176,6 +181,11 @@ export default function Shared({ uid, sid, dark, setDark, me }) {
       say(saveErrorMessage(error));
       return false;
     }
+    if (!data?.id) {
+      say(saveErrorMessage(new Error("Supabase returned no saved row")));
+      return false;
+    }
+    setMine((prev) => [{ ...data, note: "" }, ...prev]);
     const cs = chs.filter((c) => c.series_id === x.id);
     let charNote = "";
     if (cs.length) {

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { needsEnrichment } from "../lib/anilist";
+import { enrich, needsEnrichment } from "../lib/anilist";
 import {
   addFriend,
   findExistingSeries,
@@ -211,16 +211,18 @@ export default function Tracker({ user, dark, setDark, th }) {
     } = s;
     let rest = r0;
     let chs = chs0;
-    const reportError = (error) =>
-      meta.reviewChanged && id
-        ? reviewSaveErrorMessage(error)
-        : saveErrorMessage(error, !!id);
     // Only AniList-linked rows have a detail endpoint. MangaUpdates/Kitsu rows
     // carry anilist_id: null and must never trigger an AniList lookup/toast.
     if (rest.anilist_id != null && rest.anilist_id !== "" && needsEnrichment(rest)) {
       say("Filling in details…");
-      const e = await enrich(rest);
-      rest = e.row;
+      try {
+        const e = await enrich(rest);
+        rest = e.row;
+        if (!chs.length && e.chars?.length) chs = e.chars;
+      } catch (error) {
+        // AniList is optional. Never let it stop the Supabase write.
+        console.error("AniList enrichment failed:", error);
+      }
     } else if (needsEnrichment(rest)) {
       console.warn("Skipping AniList enrichment: series has no anilist_id.");
     }
@@ -236,13 +238,25 @@ export default function Tracker({ user, dark, setDark, th }) {
       user.id,
       id ? {} : { position: Math.max(-1, ...items.map((i) => i.position)) + 1 }
     );
+    // user_id is only needed on insert. Updates are owned by RLS and must
+    // target the exact row by its id.
+    if (id) delete payload.user_id;
     let r;
     try {
       r = id
-        ? await sb.from("series").update(payload).eq("id", id).select("id").single()
-        : await sb.from("series").insert(payload).select("id").single();
+        ? await sb
+            .from("series")
+            .update(payload)
+            .eq("id", id)
+            .select(SERIES_COLUMNS)
+            .single()
+        : await sb
+            .from("series")
+            .insert(payload)
+            .select(SERIES_COLUMNS)
+            .single();
     } catch (error) {
-      say(reportError(error));
+      say(saveErrorMessage(error));
       return false;
     }
     if (r.error) {
@@ -254,18 +268,28 @@ export default function Tracker({ user, dark, setDark, th }) {
           return false;
         }
       }
-      say(reportError(error));
+      say(saveErrorMessage(error));
+      return false;
+    }
+    if (!r.data?.id) {
+      say(saveErrorMessage(new Error("Supabase returned no saved row")));
       return false;
     }
 
     const sid = r.data.id;
-    const savedReview = payload.review ?? null;
-    // Apply the review before any refetch so a realtime refresh that started
-    // before this write cannot put the previous text back in the list.
+    const savedReview = r.data.review ?? null;
+    const savedRow = { ...r.data, note: String(note ?? "") };
+    // Apply the returned database row before any refetch so a realtime refresh
+    // that started before this write cannot put the previous values back.
     reviewOverrides.current.set(sid, savedReview);
-    setItems((prev) =>
-      prev.map((x) => (x.id === sid ? { ...x, review: savedReview } : x))
-    );
+    setItems((prev) => {
+      const exists = prev.some((x) => x.id === sid);
+      return exists
+        ? prev.map((x) => (x.id === sid ? { ...x, ...savedRow } : x))
+        : [savedRow, ...prev];
+    });
+    // The series is safely in Supabase; close the drawer immediately.
+    setOpen(null);
     const myNote = String(note ?? "");
     let noteNote = "";
     try {
@@ -309,7 +333,6 @@ export default function Tracker({ user, dark, setDark, th }) {
         charNote = "Series saved. Characters could not be updated this time.";
       }
     }
-    setOpen(null);
     await load();
     say(charNote || noteNote || (id ? "Saved" : "Added"));
     return true;
@@ -716,16 +739,23 @@ export default function Tracker({ user, dark, setDark, th }) {
       setDupe([dup]);
       return;
     }
-    const { data, error } = await sb
-      .from("series")
-      .insert({
-        ...row,
-        status: "want",
-        source: "Recommended by " + name,
-        position: Math.max(-1, ...items.map((i) => i.position)) + 1
-      })
-      .select("id")
-      .single();
+    const payload = seriesWritePayload(row, user.id, {
+      status: "want",
+      source: "Recommended by " + name,
+      position: Math.max(-1, ...items.map((i) => i.position)) + 1
+    });
+    let result;
+    try {
+      result = await sb
+        .from("series")
+        .insert(payload)
+        .select(SERIES_COLUMNS)
+        .single();
+    } catch (error) {
+      say(saveErrorMessage(error));
+      return;
+    }
+    const { data, error } = result;
     if (error) {
       if (isUniqueViolation(error)) {
         const existing = await findExistingSeries(user.id, row, []);
@@ -734,10 +764,14 @@ export default function Tracker({ user, dark, setDark, th }) {
           return;
         }
       }
-      console.error("Adding recommendation failed:", error);
-      say("Could not add that recommendation. Please try again.");
+      say(saveErrorMessage(error));
       return;
     }
+    if (!data?.id) {
+      say(saveErrorMessage(new Error("Supabase returned no saved row")));
+      return;
+    }
+    setItems((prev) => [{ ...data, note: "" }, ...prev]);
     const cs = fc.filter((c) => c.series_id === x.id);
     let charNote = "";
     if (cs.length) {
@@ -793,7 +827,11 @@ export default function Tracker({ user, dark, setDark, th }) {
     });
     let result;
     try {
-      result = await sb.from("series").insert(payload).select("id").single();
+      result = await sb
+        .from("series")
+        .insert(payload)
+        .select(SERIES_COLUMNS)
+        .single();
     } catch (error) {
       say(saveErrorMessage(error));
       return false;
@@ -812,6 +850,11 @@ export default function Tracker({ user, dark, setDark, th }) {
       say(saveErrorMessage(error));
       return false;
     }
+    if (!data?.id) {
+      say(saveErrorMessage(new Error("Supabase returned no saved row")));
+      return false;
+    }
+    setItems((prev) => [{ ...data, note: "" }, ...prev]);
     const sourceIds = liveFs
       .filter((row) => row.user_id === friend.uid && same(row, source))
       .map((row) => row.id);
@@ -974,10 +1017,12 @@ export default function Tracker({ user, dark, setDark, th }) {
     const { error } = await sb
       .from("series")
       .update({ chapter: next })
-      .eq("id", s.id);
+      .eq("id", s.id)
+      .select("id, chapter")
+      .single();
     if (error) {
-      console.error("Saving chapter failed:", error);
-      say("Could not save the chapter count. Please try again.");
+      console.error("Supabase save error:", error);
+      say(`Save error: ${error.message}`);
       setItems((prev) =>
         prev.map((x) => (x.id === s.id ? { ...x, chapter: current } : x))
       );
@@ -1024,7 +1069,7 @@ export default function Tracker({ user, dark, setDark, th }) {
         }
         continue;
       }
-      const row = { ...r, position: nextPos++ };
+      const row = seriesWritePayload({ ...r, position: nextPos++ }, user.id);
       add.push(row);
       have.push(row);
     }
@@ -1032,7 +1077,14 @@ export default function Tracker({ user, dark, setDark, th }) {
     let imported = 0;
     let failed = 0;
     if (add.length) {
-      const { error } = await sb.from("series").insert(add);
+      let insertResult;
+      try {
+        insertResult = await sb.from("series").insert(add);
+      } catch (error) {
+        console.error("Importing the MAL list failed:", error);
+        return say(saveErrorMessage(error));
+      }
+      const { error } = insertResult;
       if (!error) {
         imported = add.length;
       } else if (isUniqueViolation(error)) {
@@ -1045,7 +1097,15 @@ export default function Tracker({ user, dark, setDark, th }) {
             }
             continue;
           }
-          const { error: one } = await sb.from("series").insert(row);
+          let oneResult;
+          try {
+            oneResult = await sb.from("series").insert(row);
+          } catch (oneError) {
+            failed++;
+            console.error("Importing a title failed:", oneError);
+            continue;
+          }
+          const { error: one } = oneResult;
           if (!one) imported++;
           else if (isUniqueViolation(one)) skipped++;
           else {
